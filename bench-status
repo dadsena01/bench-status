@@ -54,6 +54,19 @@ run_cmd() {
 	read -n1 -s
 }
 
+run_interactive() {
+	local cmd="$1"
+	echo -e "\n${GY}┈ $cmd${RST}"
+	cd "$BENCH_DIR"
+	bash -c "$cmd"
+	echo -e "\n${GY}┈ done (press any key)${RST}"
+	read -n1 -s
+}
+
+get_redis_url() {
+	python3 -c "import json; print(json.load(open('$SITES_DIR/common_site_config.json')).get('$1',''))" 2>/dev/null
+}
+
 get_apps() {
 	local apps=()
 	while IFS= read -r a; do
@@ -113,8 +126,11 @@ while true; do
 	echo -e " ${B}${C}Actions${RST}"
 	echo -e "   ${B}${Y}m${RST}  migrate           ${B}${Y}c${RST}  clear cache       ${B}${Y}o${RST}  open in browser"
 	echo -e "   ${B}${Y}g${RST}  git status        ${B}${Y}b${RST}  open app in code  ${B}${Y}l${RST}  tail error log"
-	echo -e "   ${B}${Y}n${RST}  new site / app    ${B}${Y}d${RST}  dependencies     ${B}${Y}h${RST}  clean hosts"
-	echo -e "   ${B}${Y}q${RST}  quit"
+	echo -e "   ${B}${Y}n${RST}  new site / app    ${B}${Y}i${RST}  install app       ${B}${Y}d${RST}  dependencies"
+	echo -e "   ${B}${Y}h${RST}  clean hosts       ${B}${Y}u${RST}  update apps       ${B}${Y}k${RST}  backup site"
+	echo -e "   ${B}${Y}s${RST}  python console    ${B}${Y}p${RST}  process stats     ${B}${Y}a${RST}  clear redis"
+	echo -e "   ${B}${Y}t${RST}  run tests         ${B}${Y}x${RST}  disk usage        ${B}${Y}z${RST}  db sizes"
+	echo -e "   ${B}${Y}r${RST}  restart bench     ${B}${Y}q${RST}  quit"
 	echo -e "${GY}${SEP}${RST}"
 
 	read -n1 -s -p " > " key 2>/dev/null || true
@@ -198,8 +214,8 @@ while true; do
 				1)
 					read -r -p " App name: " app_name
 					[ -z "$app_name" ] && continue
-					run_cmd "bench new-app $app_name" 60
-					cd "$BENCH_DIR" && bench setup requirements 2>/dev/null || true
+					# new-app is interactive (asks title, publisher, license) — no piping
+					run_interactive "bench new-app $app_name"
 					;;
 				2)
 					read -r -p " Site name: " site_name
@@ -216,10 +232,21 @@ while true; do
 							[[ "$p" =~ ^[0-9]+$ ]] && ((p >= 1 && p <= ${#APPS[@]})) && selected+=" ${APPS[$((p-1))]}"
 						done
 					fi
-					run_cmd "bench new-site $site_name${selected:+ --install-apps$selected}" 120
-					run_cmd "bench --site $site_name add-to-hosts" 10
+					# new-site prompts for MySQL root + admin passwords — must stay interactive
+					run_interactive "bench new-site $site_name${selected:+ --install-apps$selected} && bench --site $site_name add-to-hosts"
 					;;
 			esac
+			;;
+		i)
+			APPS=($(get_apps))
+			echo -e " ${B}${W}Select app to install:${RST}"
+			for i in "${!APPS[@]}"; do echo "   $((i+1))) ${APPS[$i]}"; done
+			read -r -p " > " sel
+			if [[ "$sel" =~ ^[0-9]+$ ]] && ((sel >= 1 && sel <= ${#APPS[@]})); then
+				app="${APPS[$((sel-1))]}"
+				s=$(pick "site" SITE_NAMES)
+				[ -n "$s" ] && run_interactive "bench --site $s install-app $app"
+			fi
 			;;
 		d)
 			echo
@@ -263,6 +290,105 @@ while true; do
 			fi
 			echo -e "\n${GY}┈ done (press any key)${RST}"
 			read -n1 -s
+			;;
+		u)
+			APPS=($(get_apps))
+			for i in "${!APPS[@]}"; do echo "   $((i+1))) ${APPS[$i]}"; done
+			echo "   0) all apps"
+			read -r -p " > " sel
+			targets=()
+			if [ "$sel" = "0" ]; then
+				targets=("${APPS[@]}")
+			elif [[ "$sel" =~ ^[0-9]+$ ]] && ((sel >= 1 && sel <= ${#APPS[@]})); then
+				targets=("${APPS[$((sel-1))]}")
+			fi
+			for app in "${targets[@]}"; do
+				run_cmd "cd apps/$app && git pull" 60
+			done
+			[ ${#targets[@]} -gt 0 ] && run_cmd "bench build" 300
+			for s in "${SITE_NAMES[@]}"; do
+				run_cmd "bench --site $s migrate" 300
+			done
+			;;
+		k)
+			s=$(pick "site" SITE_NAMES)
+			if [ -n "$s" ]; then
+				read -r -p " Include files? [y/N] " wf
+				case "$wf" in
+					y|Y) run_cmd "bench --site $s backup --with-files" 300 ;;
+					*) run_cmd "bench --site $s backup" 180 ;;
+				esac
+			fi
+			;;
+		s)
+			s=$(pick "site" SITE_NAMES)
+			[ -n "$s" ] && run_interactive "bench --site $s console"
+			;;
+		p)
+			echo
+			echo -e " ${B}${W}$(printf "%-8s %-6s %-6s %-10s %s" PID CPU% MEM% ELAPSED CMD)${RST}"
+			ps -eo pid,pcpu,pmem,etime,cmd --sort=-pcpu 2>/dev/null \
+				| grep -E "redis-server|gunicorn|node.*socketio|frappe|honcho|rq worker" \
+				| grep -v grep | head -15 | sed 's/^/   /'
+			echo -e "\n${GY}┈ done (press any key)${RST}"
+			read -n1 -s
+			;;
+		a)
+			url=$(get_redis_url redis_cache)
+			if [ -n "$url" ]; then
+				run_cmd "redis-cli -u '$url' FLUSHALL" 15
+			else
+				echo -e " ${R}redis_cache not found in common_site_config.json${RST}"
+				read -n1 -s
+			fi
+			;;
+		t)
+			APPS=($(get_apps))
+			for i in "${!APPS[@]}"; do echo "   $((i+1))) ${APPS[$i]}"; done
+			read -r -p " > " sel
+			if [[ "$sel" =~ ^[0-9]+$ ]] && ((sel >= 1 && sel <= ${#APPS[@]})); then
+				app="${APPS[$((sel-1))]}"
+				s=$(pick "site" SITE_NAMES)
+				[ -n "$s" ] && run_cmd "bench --site $s run-tests --app $app" 600
+			fi
+			;;
+		x)
+			echo
+			echo -e " ${B}${W}Disk usage:${RST}"
+			du -sh "$BENCH_DIR"/sites/*/ 2>/dev/null | sed "s|$BENCH_DIR/||" | sed 's/^/   /'
+			du -sh "$BENCH_DIR"/apps/*/ 2>/dev/null | sed "s|$BENCH_DIR/||" | sed 's/^/   /'
+			[ -d "$BENCH_DIR/logs" ] && du -sh "$BENCH_DIR/logs" 2>/dev/null | sed "s|$BENCH_DIR/||" | sed 's/^/   /'
+			echo -e "\n${GY}┈ done (press any key)${RST}"
+			read -n1 -s
+			;;
+		z)
+			echo
+			echo -e " ${B}${W}Database sizes:${RST}"
+			for s in "${SITE_NAMES[@]}"; do
+				db=$(python3 -c "import json; print(json.load(open('$SITES_DIR/$s/site_config.json')).get('db_name',''))" 2>/dev/null)
+				if [ -n "$db" ]; then
+					size=$(bench --site "$s" mariadb -e "SELECT ROUND(SUM(data_length+index_length)/1024/1024,1) FROM information_schema.tables WHERE table_schema='$db';" -sN 2>/dev/null | tail -1)
+					printf "   %-24s %s MB\n" "$s" "${size:-?}"
+				else
+					printf "   %-24s %s\n" "$s" "${GY}no db_name${RST}"
+				fi
+			done
+			echo -e "\n${GY}┈ done (press any key)${RST}"
+			read -n1 -s
+			;;
+		r)
+			if command -v supervisorctl >/dev/null 2>&1 && [ -f "$BENCH_DIR/config/supervisor.conf" ]; then
+				run_cmd "sudo supervisorctl restart all" 30
+			else
+				BENCH_PID=$(pgrep -f "bench serve|honcho start" 2>/dev/null | head -1)
+				if [ -n "$BENCH_PID" ]; then
+					echo -e " ${Y}bench is running in another terminal (pid $BENCH_PID).${RST}"
+					echo -e " Foreground process — stop it there (Ctrl+C) and run 'bench start' again."
+				else
+					echo -e " ${GY}bench isn't running. Start it with 'bench start' in a terminal.${RST}"
+				fi
+				read -n1 -s
+			fi
 			;;
 		q) break ;;
 	esac
